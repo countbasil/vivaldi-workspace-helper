@@ -1374,3 +1374,80 @@ created and assigned a new Tech window and moved the test tab into it.
   `focusSelector` option — call directly against an open tab to test a
   selector without a fresh Cmd+T).
 - Relay logs: `~/Library/Logs/vivaldi-workspace-relay.log`.
+
+## Native tab moves via `vivaldi.tabsPrivate.move` (2026-12-06, Vivaldi 8.3.4191.52)
+
+Aaron's move of a `washington.edu` tab from Work to Tech landed back in
+Work. Root cause, confirmed live over CDP: on this build `ignoreLinkRouting`
+no longer stops workspace rules, so the tab `recreateTabInWindow` created
+in the Tech window was retagged and pulled back to Work by the
+`washington.edu -> Work` rule about 700ms after its URL committed. The new
+`workspaceId` property in the `tabs.create` schema didn't help either, and
+`tabs.update` still ignores `vivExtData`.
+
+Fix: `moveTabsNativelyToWindow` calls `vivaldi.tabsPrivate.move({tabIds,
+target: "last", windowId, workspaceId, tweaks: ["do-not-reparent",
+"allow-pin-mix"]})`, the same private call Vivaldi's own "Move to
+Workspace" uses (`PageActions.moveToWorkspace` in `bundle.js`). It's a real
+move: same tab id, history and page state kept, lands at the end of the
+window, gets the destination's `workspaceId` tag (the tag plain
+`chrome.tabs.move` never set, which was the real cause of the 2026-08-13
+"ghost tab"), and no rule fires because nothing navigates.
+`moveTabsToWorkspace` and `jumpToTab` use it first and fall back to
+`recreateTabInWindow` only if it throws or a tab ends up misplaced. A new
+`tabsMovedByUs` set makes the onAttached/vivExtData route detectors ignore
+these moves.
+
+Also: `getFocusedWindow()` now picks the source window for hotkey actions
+(move-selected-tabs, MRU, add-rule dialog). Right after a restart,
+`chrome.windows.getLastFocused` kept returning a window other than the one
+`windows.getAll` reported as `focused`, so the move hotkey acted on the
+wrong window.
+
+Verified end to end through the real relay endpoint into an existing Tech
+window.
+
+**Same day, round two:**
+- **New windows get their workspace natively.**
+  `resolveOrCreateWindowForWorkspace` now calls Vivaldi's own
+  `PageActions.setActiveWorkspace(windowId, workspaceId)` (module found by
+  `resolvePageActions`, signature `"setActiveWorkspace:"`; it's what
+  Vivaldi's "open workspace in new window", `detachWorkspace`, uses). The
+  planning doc's "no assignment API" finding only checked the read-only
+  workspace store. No AppleScript menu click, so no Accessibility
+  permission for node and no dependence on which window is frontmost; the
+  relay's `activateWorkspace` is now only the fallback (used if the module
+  isn't found or the window doesn't show the workspace within ~1.5 s).
+  Side effects handled: the `chrome.windows.create` default tab never gets
+  the workspace tag (it would sit hidden), and for a workspace with no tabs
+  `setActiveWorkspace` adds its own blank tab. Both are returned as
+  placeholders (`defaultTabId` is now a list) and `closeDefaultTabIfSafe`
+  closes each while another tab remains; `jumpToWorkspace` now calls it
+  too, which leaves exactly one blank tab for an empty workspace.
+- **Stacks.** A focused tab inside a stack is the only highlighted tab
+  (confirmed), so the move hotkey moves just that tab, per Aaron. The
+  native move needs the `"ungroup"` tweak or a stacked tab silently stays
+  put. If the selection is exactly one whole stack, `moveTabsToWorkspace`
+  rebuilds it at the destination with the same title and color
+  (`wholeStackInfo` + `restack`).
+- Verified live with a throwaway workspace: a stacked tab moved alone into
+  a workspace with no window (window created and assigned natively, no
+  relay call, only the moved tab left in it), then a whole two-tab stack
+  moved and arrived as the same stack; `jumpToWorkspace` on an empty
+  workspace left one blank tab.
+- Bug report for the `ignoreLinkRouting` regression:
+  `vivaldi-bug-report re ignoreLinkRouting ignored.md`.
+
+**Source window selects the tab below the moved one (2026-12-16, not yet
+confirmed live).** Per Aaron, after a move the source window activates the
+first remaining tab below the bottom-most moved tab, or its last tab if
+the moved tabs were at the bottom, instead of leaving the choice to
+Vivaldi. `pickSuccessorTab` computes it before the move and only counts
+tabs tagged with the workspace the window is showing (hidden tabs of
+windowless workspaces share the strip; activating one would switch the
+window's workspace). `moveTabsToWorkspace` applies it only when a moved
+tab was active.
+
+Also new in Vivaldi 8.3: tab stacks are real Chrome tab groups
+(`chrome.tabGroups`, `tabs.group`/`ungroup` work and render), which
+supersedes the "Not a bug" stack note in the Third feature section.

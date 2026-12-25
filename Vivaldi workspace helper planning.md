@@ -1597,3 +1597,44 @@ impression of a fix was very likely a fluke or a mix-up with some other
 action, not evidence of an upstream fix. Feature 4 remains necessary;
 no script-interference testing was done since the premise it was
 conditioned on didn't hold.
+
+### Vivaldi 8.3: native moves and native workspace assignment replace the old workarounds (2026-12-06)
+
+Trigger: moving a `washington.edu` tab from Work to Tech put it back in
+Work. On 8.3.4191.52 Vivaldi ignores `ignoreLinkRouting`, so the
+recreated tab was routed back by the `washington.edu -> Work` rule. Also
+broken in Vivaldi's own UI (Aaron confirmed: right-click a `uw.edu` link
+in Tech, Open Link in Workspace → Home, it lands in Work); reported
+upstream, see `vivaldi-bug-report re ignoreLinkRouting ignored.md`.
+
+What replaced what, all found by reading `bundle.js` and confirmed live
+over CDP:
+- **Moving tabs:** `vivaldi.tabsPrivate.move({tabIds, target: "last",
+  windowId, workspaceId, tweaks: ["do-not-reparent", "allow-pin-mix",
+  "ungroup"]})` instead of recreating. Real move, keeps history, gets the
+  workspace tag. This also explains the 2026-08-13 ghost tab properly:
+  `chrome.tabs.move` never sets `vivExtData.workspaceId`, and a workspace
+  window's tab strip only shows tabs tagged with its workspace.
+- **Assigning a new window:** `PageActions.setActiveWorkspace(windowId,
+  workspaceId)` instead of the AppleScript Window-menu click. The "no
+  assignment API" conclusion near the top of this doc only looked at the
+  read-only workspace store; the setter lives in the PageActions module.
+- **Stacks** are real Chrome tab groups since 8.3, so a whole selected
+  stack is rebuilt at the destination; a single focused tab in a stack
+  moves alone.
+
+Details in CLAUDE.md's "Native tab moves via `vivaldi.tabsPrivate.move`"
+section. The old paths stay as fallbacks.
+
+### Source window selects the tab below a moved one (2026-12-16)
+
+Per Aaron: after a move, the source window should show the tab that sat
+just below the moved tab, or its last tab if the moved tab was at the
+bottom, rather than whatever Vivaldi's own "after closing a tab" rule
+picks. `pickSuccessorTab` (`workspace-route-watcher.js`) works this out
+before the move, from the original layout: the first remaining tab below
+the bottom-most moved tab, counting only tabs of the workspace the window
+is showing (tabs of windowless workspaces can sit hidden in the same
+window, and activating one would switch the window's workspace).
+`moveTabsToWorkspace` activates it after the move, only if a moved tab
+was the active one. Not yet confirmed live.

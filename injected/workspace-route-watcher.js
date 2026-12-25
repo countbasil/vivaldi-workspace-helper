@@ -87,6 +87,9 @@
   // action-type string too, so this needs to be specific to the method name
   // itself, not just the feature name).
   const SIG_LINK_ROUTES_CONTROLLER = "addLinkRoutingRule(";
+  // Vivaldi's own PageActions module (bundle.js): the object that holds
+  // setActiveWorkspace, moveToWorkspace, detachWorkspace and friends.
+  const SIG_PAGE_ACTIONS = "setActiveWorkspace:";
   const RELAY_PORT = 8877; // must match relay/server.js's PORT
   // Extra settle time before deciding a tab is "background", so a
   // brand-new window's own onFocusChanged (which can lag its onCreated
@@ -128,6 +131,7 @@
 
   let workspaceStore = null;
   let linkRoutesController = null;
+  let pageActions = null;
   let lastRoutedTab = null;
   let lastMovedTabs = null;
   let relaySocket = null;
@@ -210,6 +214,53 @@
         console.warn(TAG, "req(", id, ") for link-routes controller threw:", e);
       }
     }
+    return false;
+  }
+
+  // Vivaldi's PageActions module, for setActiveWorkspace(windowId,
+  // workspaceId): the internal call behind Vivaldi's own "open workspace in
+  // new window" (PageActions.detachWorkspace = open a window, then
+  // setActiveWorkspace on it). The planning doc's "no assignment API"
+  // finding only looked at the workspace *store*, which is read-only; the
+  // setter lives here. Confirmed live 2026-12-06 (8.3.4191.52) on a fresh,
+  // unfocused window: the window took the workspace at once, no AppleScript.
+  function resolvePageActions(req) {
+    const ids = findModuleIdsBySignature(req, SIG_PAGE_ACTIONS);
+    for (const id of ids) {
+      try {
+        const mod = req(id);
+        for (const k of Object.keys(mod || {})) {
+          const cand = mod[k];
+          if (cand && typeof cand.setActiveWorkspace === "function" && typeof cand.moveToWorkspace === "function") {
+            pageActions = cand;
+            console.log(TAG, "Found PageActions in module", id);
+            return true;
+          }
+        }
+      } catch (e) {
+        console.warn(TAG, "req(", id, ") for PageActions threw:", e);
+      }
+    }
+    return false;
+  }
+
+  // Gives `windowId` the workspace via PageActions.setActiveWorkspace, then
+  // waits (up to ~1.5 s) for the store to show it. Returns false if the
+  // module wasn't found or the window never took the workspace, so the
+  // caller can fall back to the relay's menu click.
+  async function assignWorkspaceNatively(windowId, workspaceId) {
+    if (!pageActions) return false;
+    try {
+      await pageActions.setActiveWorkspace(windowId, workspaceId);
+    } catch (e) {
+      console.warn(TAG, "PageActions.setActiveWorkspace threw:", e);
+      return false;
+    }
+    for (let i = 0; i < 15; i++) {
+      if (findWindowDisplayingWorkspace(workspaceId) === windowId) return true;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    console.warn(TAG, "setActiveWorkspace returned but window", windowId, "isn't showing workspace", workspaceId);
     return false;
   }
 
@@ -687,6 +738,13 @@
   // before the onCreated event reaches this listener.
   const windowsReceivingOwnRecreatedTabs = new Map();
 
+  // Tab ids moveTabsNativelyToWindow (below) is moving right now. A native
+  // move fires onAttached and a vivExtData onUpdated, the same events the
+  // background-route detector reacts to, so both listeners skip these ids.
+  // Keyed on the tab rather than the window because, unlike a recreate, the
+  // tab id survives the move.
+  const tabsMovedByUs = new Set();
+
   function markWindowReceivingOwnTab(windowId) {
     windowsReceivingOwnRecreatedTabs.set(windowId, (windowsReceivingOwnRecreatedTabs.get(windowId) || 0) + 1);
   }
@@ -749,6 +807,19 @@
   // reference -- detaching e.g. chrome.tabs.move from chrome.tabs and
   // invoking it later loses its `this` binding, which these APIs rely on
   // internally.
+  // The window the user is looking at, for hotkey-driven actions. Prefers
+  // the window whose own `focused` flag is set over getLastFocused():
+  // confirmed live 2026-12-06 (Vivaldi 8.3.4191.52) that right after a
+  // restart getLastFocused kept returning a window other than the one
+  // windows.getAll reported as focused, so a move-to-workspace hotkey acted
+  // on the wrong window's selected tab.
+  async function getFocusedWindow({ populate = false } = {}) {
+    const all = await new Promise((resolve) => chrome.windows.getAll({ populate, windowTypes: ["normal"] }, resolve));
+    const focused = (all || []).find((w) => w.focused);
+    if (focused) return focused;
+    return new Promise((resolve) => chrome.windows.getLastFocused({ populate }, resolve));
+  }
+
   function callChrome(obj, method, ...args) {
     return new Promise((resolve, reject) => {
       obj[method](...args, (result) => {
@@ -792,6 +863,9 @@
     // close this once their own move has landed -- see jumpToTab and
     // moveSelectedTabsToWorkspace below.
     let defaultTabId = null;
+    // defaultTabId plus any blank tab setActiveWorkspace added; callers close
+    // these via closeDefaultTabIfSafe once something real is in the window.
+    const placeholderTabIds = [];
 
     if (targetWindowId != null) {
       if (focusExisting) await chrome.windows.update(targetWindowId, { focused: true });
@@ -814,14 +888,31 @@
       // immediately after the triggering event would be too early to catch it.
       setTimeout(ensureContextMenuItem, 500);
       const defaultTabs = await new Promise((resolve) => chrome.tabs.query({ windowId: targetWindowId }, resolve));
-      if (defaultTabs.length === 1) defaultTabId = defaultTabs[0].id;
+      if (defaultTabs.length === 1) {
+        defaultTabId = defaultTabs[0].id;
+        placeholderTabIds.push(defaultTabId);
+      }
       // No extra focus call needed here -- a freshly created window is
       // already the focused one, and activateWorkspaceViaMenu's own
       // "tell application Vivaldi to activate" acts on it directly, same
       // as bridge/workspace-jump.js's own ASSIGNED branch.
-      const activated = await requestActivateWorkspace(workspaceName);
-      if (!activated.ok) {
-        throw new Error("ACTIVATE_FAILED: " + activated.reason);
+      // 2026-12-06: Vivaldi's own setActiveWorkspace first (no relay, no
+      // Accessibility permission, doesn't care which window is frontmost --
+      // see resolvePageActions); the relay's AppleScript menu click is now
+      // only the fallback.
+      if (await assignWorkspaceNatively(targetWindowId, workspaceId)) {
+        // If the workspace had no tabs, setActiveWorkspace adds its own blank
+        // tab for it; that's a placeholder too once real tabs arrive.
+        const after = await new Promise((resolve) => chrome.tabs.query({ windowId: targetWindowId }, resolve));
+        const others = after.filter((t) => t.id !== defaultTabId);
+        if (others.length === 1 && BLANK_NEW_TAB_URLS.has(others[0].url || others[0].pendingUrl)) {
+          placeholderTabIds.push(others[0].id);
+        }
+      } else {
+        const activated = await requestActivateWorkspace(workspaceName);
+        if (!activated.ok) {
+          throw new Error("ACTIVATE_FAILED: " + activated.reason);
+        }
       }
       // Settle delay. Assigning a workspace to a window isn't just a label
       // change -- per the one-window-per-workspace exclusivity (see the top
@@ -840,18 +931,24 @@
       throw new Error("NO_TARGET_WORKSPACE");
     }
 
-    return { windowId: targetWindowId, created, defaultTabId };
+    return { windowId: targetWindowId, created, defaultTabId: placeholderTabIds };
   }
 
   // Closes the destination window's own leftover default tab (see
   // resolveOrCreateWindowForWorkspace) -- but only once it's no longer the
   // window's only tab, so a failed move never leaves the window empty/closed.
+  // `defaultTabId` may be one id or a list (resolveOrCreateWindowForWorkspace
+  // now returns a list: the default tab first, then any placeholder blank).
+  // Each is closed only while the window would still have another tab.
   async function closeDefaultTabIfSafe(windowId, defaultTabId) {
     if (defaultTabId == null) return;
+    const ids = Array.isArray(defaultTabId) ? defaultTabId : [defaultTabId];
     try {
-      const tabs = await new Promise((resolve) => chrome.tabs.query({ windowId }, resolve));
-      if (tabs.length > 1 && tabs.some((t) => t.id === defaultTabId)) {
-        await callChrome(chrome.tabs, "remove", defaultTabId);
+      for (const id of ids) {
+        const tabs = await new Promise((resolve) => chrome.tabs.query({ windowId }, resolve));
+        if (tabs.length > 1 && tabs.some((t) => t.id === id)) {
+          await callChrome(chrome.tabs, "remove", id);
+        }
       }
     } catch (e) {
       console.warn(TAG, "closeDefaultTabIfSafe failed:", e);
@@ -954,6 +1051,57 @@
     }
   }
 
+  // Moves tabs into a workspace's window with Vivaldi's own private API,
+  // the same call Vivaldi's own "Move to Workspace" uses
+  // (PageActions.moveToWorkspace in bundle.js), plus a windowId. Preferred
+  // over recreateTabInWindow since 2026-12-06 because:
+  // - It's a real move: the tab keeps its id, back/forward history and page
+  //   state, and it lands at the end of the window ("target: last"), so the
+  //   "select the last tab first" stack workaround isn't needed.
+  // - It sets vivExtData.workspaceId, which plain chrome.tabs.move never
+  //   does. The missing tag is what made moved tabs "ghosts": the window's
+  //   tab strip only shows tabs tagged with its own workspace.
+  // - Workspace rules don't fire, because nothing navigates. Recreating does
+  //   navigate, and on Vivaldi 8.3.4191.52 `ignoreLinkRouting` (and the new
+  //   tabs.create `workspaceId`) no longer stop a rule from retagging or
+  //   moving the new tab as soon as its URL commits. Confirmed live: a
+  //   washington.edu tab recreated in the Tech window was pulled back to
+  //   Work by the "washington.edu -> Work" rule within ~700ms.
+  // Throws if the API is missing or any tab didn't end up where asked, so
+  // callers can fall back to recreating.
+  async function moveTabsNativelyToWindow(tabIds, windowId, workspaceId) {
+    const tabsPrivate = window.vivaldi && vivaldi.tabsPrivate;
+    if (!tabsPrivate || typeof tabsPrivate.move !== "function") throw new Error("NATIVE_MOVE_UNAVAILABLE");
+    tabIds.forEach((id) => tabsMovedByUs.add(id));
+    try {
+      await callChrome(tabsPrivate, "move", {
+        tabIds,
+        target: "last",
+        windowId,
+        workspaceId,
+        // "ungroup": without it a tab sitting in a stack silently stays put
+        // (confirmed live 2026-12-06). A whole stack is rebuilt afterward by
+        // moveTabsToWorkspace's restack.
+        tweaks: ["do-not-reparent", "allow-pin-mix", "ungroup"],
+        debug: "VWH.moveTabsNativelyToWindow",
+      });
+      for (const id of tabIds) {
+        const t = await callChrome(chrome.tabs, "get", id);
+        let tagged = null;
+        try {
+          tagged = JSON.parse(t.vivExtData || "{}").workspaceId;
+        } catch (e) {}
+        if (t.windowId !== windowId || tagged !== workspaceId) {
+          throw new Error(`NATIVE_MOVE_MISPLACED tab=${id} window=${t.windowId} workspace=${tagged}`);
+        }
+      }
+    } finally {
+      // The detector's events arrive within a few ms of the move; this is
+      // generous insurance, not a measured requirement.
+      setTimeout(() => tabIds.forEach((id) => tabsMovedByUs.delete(id)), 3000);
+    }
+  }
+
   // The routed tab is then moved into whichever window that resolves to.
   async function jumpToTab(tabId, workspaceId, workspaceName) {
     try {
@@ -975,7 +1123,15 @@
 
       const currentTab = await getTab(tabId);
       if (currentTab && currentTab.windowId !== targetWindowId) {
-        tabId = await recreateTabInWindow(currentTab, targetWindowId, true);
+        const wsId = workspaceId != null ? workspaceId : findWorkspaceIdForWindow(targetWindowId);
+        try {
+          if (wsId == null) throw new Error("NO_WORKSPACE_FOR_NATIVE_MOVE");
+          await moveTabsNativelyToWindow([tabId], targetWindowId, wsId);
+          await callChrome(chrome.tabs, "update", tabId, { active: true });
+        } catch (e) {
+          console.warn(TAG, "Native move failed, recreating the tab instead:", e);
+          tabId = await recreateTabInWindow(currentTab, targetWindowId, true);
+        }
       } else {
         await chrome.tabs.update(tabId, { active: true });
       }
@@ -1015,7 +1171,12 @@
     try {
       const ws = findWorkspaceByName(workspaceName);
       if (!ws) return { ok: false, reason: "UNKNOWN_WORKSPACE" };
-      const { windowId, created } = await resolveOrCreateWindowForWorkspace(ws.id, ws.name);
+      const { windowId, created, defaultTabId } = await resolveOrCreateWindowForWorkspace(ws.id, ws.name);
+      // 2026-12-06: with the native assignment, chrome.windows.create's own
+      // tab never gets the workspace tag, so it sits hidden in the window
+      // (Vivaldi adds its own blank tab if the workspace had none). Close it
+      // whenever the window has something else to show.
+      if (created) await closeDefaultTabIfSafe(windowId, defaultTabId);
       return { ok: true, windowId, created, workspaceId: ws.id, workspaceName: ws.name };
     } catch (e) {
       return { ok: false, reason: String((e && e.message) || e) };
@@ -1031,7 +1192,73 @@
   // *existing* target window; a brand-new window is always left focused
   // regardless (see that function's own comment on why), so this reclaims
   // focus for the source afterward when the caller doesn't want to follow.
+  // If `tabs` is exactly one whole tab stack (Vivaldi stacks are real Chrome
+  // tab groups since 8.3), returns its look so the stack can be rebuilt at
+  // the destination; otherwise null. A single tab, a partial stack, or a
+  // mix moves as plain tabs.
+  async function wholeStackInfo(tabs, sourceWindowId) {
+    if (tabs.length < 2 || !chrome.tabGroups) return null;
+    const gid = tabs[0].groupId;
+    if (gid == null || gid === -1 || !tabs.every((t) => t.groupId === gid)) return null;
+    try {
+      const members = await callChrome(chrome.tabs, "query", { windowId: sourceWindowId, groupId: gid });
+      if (members.length !== tabs.length) return null;
+      const g = await callChrome(chrome.tabGroups, "get", gid);
+      return { title: g.title || "", color: g.color };
+    } catch (e) {
+      console.warn(TAG, "wholeStackInfo failed:", e);
+      return null;
+    }
+  }
+
+  // Puts `tabIds` (already in `windowId`) back into one stack, unless the
+  // move kept them together on its own.
+  async function restack(tabIds, windowId, look) {
+    try {
+      const now = await Promise.all(tabIds.map((id) => callChrome(chrome.tabs, "get", id)));
+      const g0 = now[0].groupId;
+      if (g0 !== -1 && now.every((t) => t.groupId === g0)) return;
+      const gid = await callChrome(chrome.tabs, "group", { tabIds, createProperties: { windowId } });
+      const props = { title: look.title };
+      if (look.color) props.color = look.color;
+      await callChrome(chrome.tabGroups, "update", gid, props);
+    } catch (e) {
+      console.warn(TAG, "restack failed (tabs moved, just not stacked):", e);
+    }
+  }
+
+  // The tab the source window should show once `movedTabs` leave it (Aaron,
+  // 2026-12-16): the first remaining tab below the bottom-most moved tab,
+  // or the last remaining tab if the moved ones were at the bottom. Left to
+  // itself Vivaldi picks by its own "after closing a tab" rule, which can
+  // land anywhere. Only tabs of the workspace the window is showing count:
+  // tabs of windowless workspaces can sit hidden in the same window, and
+  // activating one of those would flip the window's workspace. Must run
+  // before the move, while the indexes still describe the original layout.
+  async function pickSuccessorTab(sourceWindowId, movedTabs) {
+    try {
+      const movedIds = new Set(movedTabs.map((t) => t.id));
+      const shownWs = findWorkspaceIdForWindow(sourceWindowId);
+      const wsOf = (t) => {
+        try { return JSON.parse(t.vivExtData || "{}").workspaceId ?? null; } catch (e) { return null; }
+      };
+      const all = await callChrome(chrome.tabs, "query", { windowId: sourceWindowId });
+      const remaining = all
+        .filter((t) => !movedIds.has(t.id) && String(wsOf(t)) === String(shownWs))
+        .sort((a, b) => a.index - b.index);
+      if (!remaining.length) return null;
+      const lastMovedIndex = Math.max(...movedTabs.map((t) => t.index));
+      return (remaining.find((t) => t.index > lastMovedIndex) || remaining[remaining.length - 1]).id;
+    } catch (e) {
+      console.warn(TAG, "pickSuccessorTab failed:", e);
+      return null;
+    }
+  }
+
   async function moveTabsToWorkspace(tabs, sourceWindowId, workspaceId, workspaceName, { focusDestination } = {}) {
+    const stackLook = await wholeStackInfo(tabs, sourceWindowId);
+    // Only matters if the source window's active tab is leaving.
+    const successorId = tabs.some((t) => t.active) ? await pickSuccessorTab(sourceWindowId, tabs) : null;
     const { windowId: targetWindowId, created, defaultTabId } = await resolveOrCreateWindowForWorkspace(workspaceId, workspaceName, {
       focusExisting: focusDestination,
     });
@@ -1054,11 +1281,48 @@
       // moving to sit alongside that workspace's existing tabs. See
       // recreateTabInWindow's own comment for why this is a post-creation
       // chrome.tabs.move rather than an index passed to chrome.tabs.create.
-      for (const tab of tabs) {
-        await recreateTabInWindow(tab, targetWindowId, tab.active, true);
+      //
+      // 2026-12-06: moveTabsNativelyToWindow first (real move, keeps
+      // history, immune to workspace rules -- see its comment); the
+      // recreate loop below is now only the fallback.
+      let movedNatively = false;
+      let finalIds = tabs.map((t) => t.id);
+      try {
+        await moveTabsNativelyToWindow(tabs.map((t) => t.id), targetWindowId, workspaceId);
+        movedNatively = true;
+        const wasActive = tabs.find((t) => t.active);
+        if (wasActive) await callChrome(chrome.tabs, "update", wasActive.id, { active: true });
+      } catch (e) {
+        console.warn(TAG, "Native move failed, recreating tabs instead:", e);
       }
+      if (!movedNatively) {
+        finalIds = [];
+        for (const tab of tabs) {
+          // A tab the native move did manage to place is skipped, so a
+          // partial failure never duplicates it.
+          const current = await getTab(tab.id);
+          if (!current) continue;
+          if (current.windowId === targetWindowId) {
+            finalIds.push(current.id);
+            continue;
+          }
+          finalIds.push(await recreateTabInWindow(current, targetWindowId, tab.active, true));
+        }
+      }
+      // A whole stack selected and moved arrives as a stack (Aaron,
+      // 2026-12-06: "nice, not essential"). A single tab -- even one that
+      // sat in a stack -- arrives on its own.
+      if (stackLook && finalIds.length > 1) await restack(finalIds, targetWindowId, stackLook);
     }
     await closeDefaultTabIfSafe(targetWindowId, defaultTabId);
+
+    if (successorId != null && targetWindowId !== sourceWindowId) {
+      try {
+        await callChrome(chrome.tabs, "update", successorId, { active: true });
+      } catch (e) {
+        console.warn(TAG, "Couldn't select the tab below the moved one:", e);
+      }
+    }
 
     if (!focusDestination && targetWindowId !== sourceWindowId) {
       await chrome.windows.update(sourceWindowId, { focused: true });
@@ -1086,7 +1350,7 @@
       const ws = findWorkspaceByName(workspaceName);
       if (!ws) return { ok: false, reason: "UNKNOWN_WORKSPACE" };
 
-      const sourceWin = await new Promise((resolve) => chrome.windows.getLastFocused({}, resolve));
+      const sourceWin = await getFocusedWindow();
       if (!sourceWin) return { ok: false, reason: "NO_FOCUSED_WINDOW" };
 
       const selectedTabs = await new Promise((resolve) =>
@@ -1235,7 +1499,7 @@
     try {
       if (!mruTraversal) {
         // Make sure index 0 really is the tab being looked at right now.
-        const win = await new Promise((resolve) => chrome.windows.getLastFocused({}, resolve));
+        const win = await getFocusedWindow();
         if (win) {
           const [active] = await new Promise((resolve) => chrome.tabs.query({ windowId: win.id, active: true }, resolve));
           if (active) mruRecord(active.id);
@@ -1473,7 +1737,7 @@
   // active in the currently focused window, same "what am I looking at right
   // now" semantics as jumpToLastRoutedTab/moveSelectedTabsToWorkspace.
   async function openAddRuleDialogForFocusedWindow() {
-    const win = await new Promise((resolve) => chrome.windows.getLastFocused({ populate: true }, resolve));
+    const win = await getFocusedWindow({ populate: true });
     if (!win) return { ok: false, reason: "NO_FOCUSED_WINDOW" };
     const activeTab = (win.tabs || []).find((t) => t.active);
     if (!activeTab) return { ok: false, reason: "NO_ACTIVE_TAB" };
@@ -1615,6 +1879,9 @@
     // move-to-workspace) doesn't depend on it. Only the add-rule dialog does
     // (addWorkspaceRule checks linkRoutesController itself and reports
     // CONTROLLER_UNAVAILABLE rather than throwing).
+    if (!resolvePageActions(req)) {
+      console.warn(TAG, "PageActions not found -- new windows will be assigned via the relay's menu click.");
+    }
     if (!resolveLinkRoutesController(req)) {
       console.error(TAG, "Link-routes controller module resolution failed -- add-rule dialog will be unavailable.");
     }
@@ -1657,6 +1924,7 @@
     // destination window in one step, which onCreated alone already
     // catches -- onAttached is what covers the two-step case.)
     chrome.tabs.onAttached.addListener((tabId, attachInfo) => {
+      if (tabsMovedByUs.has(tabId)) return; // our own native move, not a route
       checkIfBackgroundThenHandle(attachInfo.newWindowId, (cb) => {
         chrome.tabs.get(tabId, (tab) => cb(chrome.runtime.lastError ? null : tab));
       });
@@ -1665,6 +1933,7 @@
     // see checkWorkspaceTagThenHandle's comment.
     chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       if (!changeInfo.vivExtData) return;
+      if (tabsMovedByUs.has(tabId)) return; // our own native move, not a route
       checkWorkspaceTagThenHandle(tab);
     });
     // window-toast.js (running in window.html, the only place with a
@@ -1775,6 +2044,9 @@
         return lastMovedTabs;
       },
       linkRoutesController,
+      get pageActions() {
+        return pageActions;
+      },
       addWorkspaceRule,
       openAddRuleDialogForFocusedWindow,
       jumpToWorkspace,

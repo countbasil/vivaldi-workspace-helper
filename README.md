@@ -73,8 +73,9 @@ is just the human install guide.
 
 ## Prerequisites
 
-- macOS (uses AppleScript/System Events throughout — Vivaldi has no
-  workspace-assignment API of its own).
+- macOS. Workspace assignment uses Vivaldi's own internal command; an
+  AppleScript/System Events click on Vivaldi's Window menu is kept only as
+  a fallback if a future Vivaldi update breaks that command.
 - [Node.js](https://nodejs.org/) (tested with the Homebrew build,
   `/opt/homebrew/bin/node`).
 - Vivaldi, obviously.
@@ -115,11 +116,11 @@ project doesn't hook the update process itself.
 ### 2. Install and run the relay
 
 The relay (`relay/server.js`) is what lets an external hotkey ask Vivaldi to
-jump to the last routed tab (Feature 2, without clicking the toast), and is
-also how the injected script asks a real OS process to assign a workspace to
-a brand-new window — page JS can't drive System Events itself, so both
-features depend on this being up whenever a target workspace needs a
-brand-new window created and assigned.
+jump to the last routed tab (Feature 2, without clicking the toast), and
+carries every other external hotkey (Features 3, 4, 5, 7). New windows are
+given their workspace from inside Vivaldi (its own `setActiveWorkspace`,
+since 2026-12-06); the relay's AppleScript menu click is only the fallback
+if that ever stops working.
 
 ```
 cd relay
@@ -262,9 +263,10 @@ curl -s -G --data-urlencode "workspace=Claude" \
 spaces correctly, so don't paste the name straight into the URL). Same
 mirrored pattern as Feature 4's per-workspace move macros.
 
-First use that needs to *create* a window will prompt for an
-Accessibility/Automation permission, same as Feature 4 — the relay drives
-Vivaldi's Window menu via System Events. Allow it once.
+No Accessibility permission is needed in normal use: a new window gets its
+workspace through Vivaldi's own internal command. Only if that fallback to
+the relay's Window-menu click ever runs does macOS ask for an
+Accessibility/Automation permission for Node.
 
 ---
 
@@ -294,7 +296,9 @@ to the named workspace — creating and assigning a window for it first if
 none exists yet, exactly like Features 1–3 already do, so nothing already
 in that window gets disturbed. Focus deliberately stays on the window you
 triggered the move from — the moved tab(s) aren't followed there
-automatically. Instead, a "Moved N tab(s) to `<emoji>` `<name>`" toast
+automatically. That window then selects the tab that sat just below the
+moved one (below the bottom-most one, for a multi-selection), or its last
+tab if the moved tab was at the bottom. Instead, a "Moved N tab(s) to `<emoji>` `<name>`" toast
 appears — click it, or press Tab while it's showing, to switch there — and
 the same jump is reachable from outside Vivaldi too:
 
@@ -307,11 +311,12 @@ its toast is still on screen. Bind this to its own hotkey alongside the
 per-workspace move macros below if you want a keyboard-only way to follow
 a move without reaching for the mouse.
 
-**First use will prompt for an Accessibility/Automation permission** — the
-relay drives Vivaldi's Window menu via System Events (same as Feature 3)
-whenever it needs to create and assign a new workspace window, so macOS
-asks you to approve Node controlling System Events/Vivaldi the first time
-that actually happens. Allow it once; it won't ask again.
+**Tab stacks:** if the focused tab sits in a stack, only that tab moves
+(Vivaldi selects just the focused tab, not its stack). If you select a
+whole stack (all of its tabs) and move it, it arrives as the same stack,
+with the same name and color.
+
+No Accessibility permission is needed in normal use (see Feature 3).
 
 ### Wire up a Keyboard Maestro macro per workspace
 
@@ -344,33 +349,22 @@ it just focused) or `{"ok":false, "reason":…}` — `"NO_RECENT_MOVE"` (nothing
 moved yet this session), `"TARGET_WINDOW_GONE"` (that window was closed
 since), plus the same `"NOT_CONNECTED"`/`"TIMEOUT"` as above.
 
-**How a "move" actually works, and what that costs.** Rather than moving a
-tab to its destination window, this closes the original and creates a new
-one there with the same URL. That's not the obvious choice — it's a
-deliberate workaround: Chrome's own cross-window `chrome.tabs.move` turned
-out to be unreliable in this Vivaldi build, confirmed live via CDP —
-"moved" tabs were correct in every API-visible way (title, active state)
-but permanently missing from the tab strip itself, unreachable by clicking
-or Ctrl+Tab, even after waiting or forcing a UI redraw. Recreating the tab
-avoids that bug entirely (going through the same code path a normal Cmd+T
-uses), but it means **a moved tab loses its own back/forward navigation
-history and any unsaved in-page state** (form input, scroll position beyond
-what the URL encodes). A stray tab from a tab stack also arrives at the
-destination as a standalone tab, not still stacked with its former
-neighbors — there's no way to preserve a stack across a window boundary at
-all. See the planning doc's 2026-08-13 sections for the full live-diagnosis
-trail (this took two rounds of fixes to actually nail down).
+**How a move works (since 2026-12-06).** Tabs are moved with Vivaldi's own
+internal move command, the one behind its "Move to Workspace" menu. It's a
+real move: the tab keeps its back/forward history and page state, lands at
+the end of the destination's tab list, and your workspace rules can't
+send it back (nothing reloads).
 
-**If your destination window ends up with a new tab stack you didn't ask
-for**, that's Vivaldi's own "automatically create tab stacks" setting, not
-something this project is doing — confirmed live: creating a tab via a
-genuine `Cmd+T` in a window that already has exactly one tab produces the
-*exact same* stack, with no Feature 4 involvement at all. There's no
-extension API this project can use to prevent it (Vivaldi's tab-stack
-membership lives in a proprietary field not exposed to `chrome.tabs`, and
-directly overwriting it is silently ignored). If you don't want this,
-disable that Vivaldi setting; it's not something Feature 4 can control on
-a per-move basis.
+Before that, a move closed the tab and reopened its URL in the
+destination, because Chrome's own `chrome.tabs.move` leaves tabs invisible
+in a workspace window (it never tags them with the workspace). That cost
+the tab's history, and on Vivaldi 8.3.4191.52 it stopped working for URLs
+that match a workspace rule: Vivaldi now ignores the "don't apply rules"
+flag, so the reopened tab got pulled straight back to the rule's
+workspace (reported upstream; see
+`vivaldi-bug-report re ignoreLinkRouting ignored.md`). Reopening is still
+there as a fallback if the internal move ever fails, with those same
+costs.
 
 ---
 
@@ -437,8 +431,9 @@ Needs the same install as Features 1 & 2 (`injected/install.sh` + the
 relay) — nothing extra to install.
 
 **How it works, and why it doesn't need any UI automation.** Unlike
-workspace *assignment* (Feature 3/4's territory, which genuinely has no
-extension API and has to drive Vivaldi's own Window menu via AppleScript),
+workspace *assignment* (Feature 3/4's territory, which has no extension
+API and uses Vivaldi's own internal `setActiveWorkspace`, with an
+AppleScript Window-menu click as fallback),
 routing rules turned out to have a real one: reading the actual
 `Preferences` file on disk shows rules live at
 `vivaldi.workspaces.link_routes` as `{id, type, expression, workspaceId}`
@@ -577,9 +572,6 @@ from Vivaldi:
 
 **Limitations**
 
-- A tab in a workspace that has no window gets recreated in the new window
-  (the same workaround Feature 4 uses for a broken Vivaldi tab move), so it
-  loses its back/forward history and any in-page state.
 - The list lives in memory and starts over when Vivaldi restarts.
 - Private windows are tracked separately and aren't included.
 
